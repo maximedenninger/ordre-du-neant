@@ -436,6 +436,15 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    /* Le site ne vit qu'en https. Sans cette redirection, l'adresse en
+       http répond quand même et Google explore deux fois chaque page
+       pour n'en garder qu'une : du budget d'exploration dépensé pour
+       rien, sur un site qui attend justement d'être exploré. */
+    if (url.protocol === 'http:') {
+      url.protocol = 'https:';
+      return Response.redirect(url.toString(), 301);
+    }
+
     /* Répétition de l'ouverture : /apercu-ouverture?secondes=15 joue le
        compte à rebours et son animation, sans rien ouvrir. */
     if (url.pathname === '/apercu-ouverture') {
