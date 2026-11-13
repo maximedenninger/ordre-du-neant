@@ -532,6 +532,20 @@ export default {
         }, 502, 0);
       }
     }
+    /* La veille : nouvelles du verse, état des serveurs et vidéos
+       officielles, relevés ici plutôt que par le bot. */
+    if (url.pathname === '/api/veille') {
+      try {
+        return await servirVeille(request, env, ctx);
+      } catch (e) {
+        return reponse({
+          erreur: 'veille',
+          message: String((e && e.message) || e),
+          pile: String((e && e.stack) || '').split('\n').slice(0, 4),
+        }, 502, 0);
+      }
+    }
+
     if (url.pathname === '/api/radio') {
       return servirRadio(request, env, ctx);
     }
@@ -1238,6 +1252,229 @@ async function servirMarcheHistorique(request, env, ctx) {
   };
 
   const sortie = reponse(corps, 200, 3600);
+  ctx.waitUntil(cache.put(cle, sortie.clone()));
+  return sortie;
+}
+
+/* --------------------------------------------------------
+   LA VEILLE DU VERSE
+   --------------------------------------------------------
+   Le bot lisait l'API de DeveloperTracker, qui a cessé de
+   moissonner fin octobre 2026 : plus une seule publication
+   depuis, donc des salons muets pendant que RSI publiait
+   tous les jours. On lit maintenant les sources officielles
+   nous-mêmes, depuis le Worker. Cloudflare les joint sans
+   peine, la réponse est mise en cache pour tout le monde,
+   et le bot n'a plus qu'une adresse à interroger, la nôtre.
+
+   Trois sources indépendantes : si l'une tombe, les autres
+   passent quand même, et la réponse dit laquelle a échoué.
+   -------------------------------------------------------- */
+
+const VEILLE_CACHE_SECONDES = 600;
+const UA_VEILLE = 'OrdreDuNeant (https://ordre-du-neant.fr, 1.0)';
+const RSI_COMM_LINK = 'https://robertsspaceindustries.com/comm-link';
+const FLUX_STATUT = 'https://status.robertsspaceindustries.com/index.xml';
+const CHAINE_YOUTUBE = 'https://www.youtube.com/@StarCitizen';
+const FLUX_YOUTUBE = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
+const VEILLE_MAX = 20;
+
+async function texteDistant(adresse, secondes = 12) {
+  const r = await fetch(adresse, {
+    headers: {
+      'User-Agent': UA_VEILLE,
+      'Accept-Language': 'en',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    },
+    signal: AbortSignal.timeout(secondes * 1000),
+  });
+  if (!r.ok) throw new Error(new URL(adresse).hostname + ' ' + r.status);
+  return r.text();
+}
+
+/** Les entités et les blocs CDATA, rendus lisibles. */
+function decoder(t) {
+  return String(t ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+}
+
+/* Les balises deviennent des espaces, sinon « a<b>b</b> » se lirait
+   « ab » ; reste à recoller la ponctuation, qui se retrouve sinon
+   détachée du mot : « rétablie . ». */
+const sansBalises = (h) => decoder(String(h ?? '').replace(/<[^>]+>/g, ' '))
+  .replace(/\s+/g, ' ')
+  .replace(/\s+([.,)\]…])/g, '$1')
+  .trim();
+
+/** Contenu de la première balise <nom> rencontrée. */
+function entre(bloc, nom) {
+  const m = new RegExp('<' + nom + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/' + nom + '>', 'i').exec(bloc);
+  return m ? decoder(m[1]).trim() : '';
+}
+
+function dateSure(valeur) {
+  const d = new Date(valeur);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/* ---- 1. Les Comm-Links de RSI ---- */
+
+/* La page de liste n'offre aucun flux : on y relève les liens
+   d'article, qui portent tous un numéro et un intitulé. Le
+   numéro fait l'identité, l'intitulé sert de repli quand le
+   texte du lien n'est pas exploitable. */
+/* Le lien englobe l'image, le titre et la date affichée. On écarte
+   la date, on prend l'élément de titre s'il existe, et on se rabat
+   sur le texte entier quand la page change de forme. */
+function titreDuLien(dedans) {
+  const sansDate = String(dedans)
+    .replace(/<time[\s\S]*?<\/time>/gi, ' ')
+    .replace(/<([a-z]+)[^>]*class="[^"]*\bdate\b[^"]*"[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  const cible = /<[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]*?)<\//i.exec(sansDate)
+    || /<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i.exec(sansDate);
+  const texte = sansBalises(cible ? cible[1] : sansDate);
+  return texte && texte.length <= 160 ? texte : '';
+}
+
+function lireCommLinks(html) {
+  const trouves = new Map();
+  const motif = /<a\b[^>]*href="(?:https:\/\/robertsspaceindustries\.com)?\/(?:[a-z]{2}\/)?comm-link\/([a-z0-9-]+)\/(\d+)-([^"?#]*)"[^>]*>([\s\S]{0,4000}?)<\/a>/gi;
+  let m;
+  while ((m = motif.exec(html)) !== null) {
+    const [, categorie, numero, limace, dedans] = m;
+    if (trouves.has(numero)) continue;
+
+    const parLimace = decoder(limace).replace(/-+/g, ' ').replace(/\s+/g, ' ').trim();
+    const titre = titreDuLien(dedans) || parLimace;
+
+    const image = (/background-image\s*:\s*url\(['"]?([^'")]+)/i.exec(dedans)
+      || /<img[^>]+src="([^"]+)"/i.exec(dedans) || [])[1] || null;
+    const quand = (/datetime="([^"]+)"/i.exec(dedans) || [])[1] || null;
+
+    trouves.set(numero, {
+      id: 'cl:' + numero,
+      source: 'comm-link',
+      categorie,
+      titre: titre || 'Comm-Link ' + numero,
+      url: 'https://robertsspaceindustries.com/comm-link/' + categorie + '/' + numero + '-' + limace,
+      date: quand ? dateSure(quand) : null,
+      numero: Number(numero),
+      image: image && image.startsWith('//') ? 'https:' + image : image,
+      resume: '',
+    });
+  }
+  /* Sans date dans la page, le numéro ordonne : il grandit. */
+  return [...trouves.values()].sort((a, b) => b.numero - a.numero).slice(0, VEILLE_MAX);
+}
+
+/* ---- 2. L'état des serveurs ---- */
+
+function lireRss(xml) {
+  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].map((m) => {
+    const b = m[1];
+    const url = entre(b, 'link');
+    return {
+      id: 'st:' + (entre(b, 'guid') || url || entre(b, 'title')).slice(-80),
+      source: 'statut',
+      titre: entre(b, 'title') || 'Incident',
+      url,
+      date: dateSure(entre(b, 'pubDate')),
+      resume: sansBalises(entre(b, 'description')).slice(0, 600),
+      image: null,
+    };
+  }).slice(0, VEILLE_MAX);
+}
+
+/* ---- 3. Les vidéos de la chaîne officielle ---- */
+
+/* Le flux demande l'identifiant interne de la chaîne. On le
+   relève sur sa page plutôt que de le figer ici : CIG peut
+   changer de chaîne, pas nous de déploiement. */
+async function identifiantChaine() {
+  const html = await texteDistant(CHAINE_YOUTUBE, 12);
+  const m = /"(?:channelId|externalId)"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
+    || /channel\/(UC[\w-]{20,})/.exec(html);
+  if (!m) throw new Error('identifiant de chaîne introuvable');
+  return m[1];
+}
+
+function lireAtom(xml) {
+  return [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)].map((m) => {
+    const b = m[1];
+    return {
+      id: 'yt:' + (entre(b, 'yt:videoId') || entre(b, 'id')),
+      source: 'video',
+      titre: entre(b, 'title') || 'Vidéo',
+      url: (/<link[^>]+rel="alternate"[^>]+href="([^"]+)"/i.exec(b) || [])[1] || '',
+      date: dateSure(entre(b, 'published')),
+      resume: sansBalises(entre(b, 'media:description')).slice(0, 600),
+      image: (/<media:thumbnail[^>]+url="([^"]+)"/i.exec(b) || [])[1] || null,
+    };
+  }).slice(0, VEILLE_MAX);
+}
+
+/* ---- Le tri entre les deux salons ---- */
+
+/* Ce qui décrit une version va dans les notes, le reste dans
+   le bulletin. L'état des serveurs est opérationnel lui aussi. */
+const MOTS_NOTES = /patch\s*notes?|hotfix|\balpha\s*\d|\b\d+\.\d+\.\d+|\bptu\b|live\s*release/i;
+const canalDe = (p) => (p.source === 'statut' || MOTS_NOTES.test(p.titre) ? 'notes' : 'bulletin');
+
+async function servirVeille(request, env, ctx) {
+  const url = new URL(request.url);
+  const cache = caches.default;
+  const cle = new Request(url.origin + '/api/veille', { method: 'GET' });
+
+  /* Mise au point : /api/veille?brut=1 rend la page de RSI telle
+     qu'elle arrive, pour écrire le relevé sans rien deviner. */
+  if (url.searchParams.get('brut') === '1') {
+    const html = await texteDistant(RSI_COMM_LINK, 15).catch((e) => 'ERREUR ' + e.message);
+    return new Response(html.slice(0, 40000), {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const garde = await cache.match(cle);
+  if (garde) return garde;
+
+  const [commlink, statut, video] = await Promise.allSettled([
+    texteDistant(RSI_COMM_LINK, 15).then(lireCommLinks),
+    texteDistant(FLUX_STATUT, 12).then(lireRss),
+    identifiantChaine().then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom),
+  ]);
+
+  const etat = {};
+  const publications = [];
+  [['commlink', commlink], ['statut', statut], ['video', video]].forEach(([nom, r]) => {
+    if (r.status === 'fulfilled') {
+      etat[nom] = { ok: true, n: r.value.length };
+      publications.push(...r.value);
+    } else {
+      etat[nom] = { ok: false, erreur: String(r.reason?.message ?? r.reason) };
+    }
+  });
+
+  /* Les trois sources muettes, c'est une panne : on le dit avec
+     un code d'erreur pour que le bot alerte au lieu de se taire. */
+  if (!publications.length) {
+    return reponse({ erreur: 'veille', sources: etat }, 502, 60);
+  }
+
+  const corps = {
+    maj: new Date().toISOString(),
+    sources: etat,
+    publications: publications
+      .map((p) => ({ ...p, canal: canalDe(p) }))
+      .sort((a, b) => (Date.parse(b.date ?? 0) || 0) - (Date.parse(a.date ?? 0) || 0)),
+  };
+
+  const sortie = reponse(corps, 200, VEILLE_CACHE_SECONDES);
   ctx.waitUntil(cache.put(cle, sortie.clone()));
   return sortie;
 }
