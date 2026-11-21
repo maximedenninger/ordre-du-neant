@@ -1325,6 +1325,23 @@ function dateSure(valeur) {
 
 /* ---- 1. Les Comm-Links de RSI ---- */
 
+/* La page n'affiche aucune date absolue, seulement « 17 hours ago ».
+   On la retraduit en instant : approximatif à l'heure près, mais il
+   ne sert qu'à ordonner les articles et à écarter les vieux. */
+const UNITES_AGE = {
+  second: 1e3, minute: 60e3, hour: 3600e3,
+  day: 86400e3, week: 7 * 86400e3, month: 30 * 86400e3, year: 365 * 86400e3,
+};
+
+function dateRelative(texte, maintenant = Date.now()) {
+  const m = /(\d+|an?)\s*(second|minute|hour|day|week|month|year)s?\s*ago/i.exec(String(texte ?? ''));
+  if (!m) return null;
+  const n = /^an?$/i.test(m[1]) ? 1 : Number(m[1]);
+  const unite = UNITES_AGE[m[2].toLowerCase()];
+  if (!unite) return null;
+  return new Date(maintenant - n * unite).toISOString();
+}
+
 /* La page de liste n'offre aucun flux : on y relève les liens
    d'article, qui portent tous un numéro et un intitulé. Le
    numéro fait l'identité, l'intitulé sert de repli quand le
@@ -1342,20 +1359,40 @@ function titreDuLien(dedans) {
   return texte && texte.length <= 160 ? texte : '';
 }
 
-function lireCommLinks(html) {
+/* Les vignettes arrivent en chemin relatif ou en « // » : Discord
+   veut une adresse entière pour afficher l'image. */
+function absolue(lien) {
+  if (!lien) return null;
+  if (lien.startsWith('//')) return 'https:' + lien;
+  if (lien.startsWith('/')) return 'https://robertsspaceindustries.com' + lien;
+  return lien;
+}
+
+function lireCommLinks(html, maintenant = Date.now()) {
   const trouves = new Map();
-  const motif = /<a\b[^>]*href="(?:https:\/\/robertsspaceindustries\.com)?\/(?:[a-z]{2}\/)?comm-link\/([a-z0-9-]+)\/(\d+)-([^"?#]*)"[^>]*>([\s\S]{0,4000}?)<\/a>/gi;
+  /* Chaque carte est un lien dont les attributs portent déjà le titre
+     propre ; le corps de la carte donne l'image et l'âge affiché. On
+     ne cherche pas la balise fermante, qui varie : on lit la fenêtre
+     de HTML qui suit, jusqu'au lien suivant. */
+  const motif = /<a\b([^>]*\bhref="(?:https:\/\/robertsspaceindustries\.com)?\/(?:[a-z]{2}\/)?comm-link\/([a-z0-9-]+)\/(\d+)-([^"?#]*)"[^>]*)>/gi;
   let m;
   while ((m = motif.exec(html)) !== null) {
-    const [, categorie, numero, limace, dedans] = m;
+    const [tout, attributs, categorie, numero, limace] = m;
     if (trouves.has(numero)) continue;
 
-    const parLimace = decoder(limace).replace(/-+/g, ' ').replace(/\s+/g, ' ').trim();
-    const titre = titreDuLien(dedans) || parLimace;
+    const suivant = html.indexOf('comm-link/', m.index + tout.length);
+    const fenetre = html.slice(m.index, suivant === -1 ? m.index + 4000 : Math.min(m.index + 4000, suivant));
 
-    const image = (/background-image\s*:\s*url\(['"]?([^'")]+)/i.exec(dedans)
-      || /<img[^>]+src="([^"]+)"/i.exec(dedans) || [])[1] || null;
-    const quand = (/datetime="([^"]+)"/i.exec(dedans) || [])[1] || null;
+    const parAttribut = decoder((/\btitle="([^"]*)"/i.exec(attributs) || [])[1] || '').trim();
+    const parLimace = decoder(limace).replace(/-+/g, ' ').replace(/\s+/g, ' ').trim();
+    const titre = parAttribut || titreDuLien(fenetre) || parLimace;
+
+    const image = (/background-image\s*:\s*url\(['"]?([^'")]+)/i.exec(fenetre)
+      || /<img[^>]+src="([^"]+)"/i.exec(fenetre) || [])[1] || null;
+
+    const age = (/time_ago[\s\S]{0,300}?>([^<]*\bago\b[^<]*)</i.exec(fenetre) || [])[1] || null;
+    const exacte = (/datetime="([^"]+)"/i.exec(fenetre) || [])[1] || null;
+    const date = exacte ? dateSure(exacte) : dateRelative(age, maintenant);
 
     trouves.set(numero, {
       id: 'cl:' + numero,
@@ -1363,13 +1400,14 @@ function lireCommLinks(html) {
       categorie,
       titre: titre || 'Comm-Link ' + numero,
       url: 'https://robertsspaceindustries.com/comm-link/' + categorie + '/' + numero + '-' + limace,
-      date: quand ? dateSure(quand) : null,
+      date,
+      approchee: !exacte && !!date,
       numero: Number(numero),
-      image: image && image.startsWith('//') ? 'https:' + image : image,
+      image: absolue(image),
       resume: '',
     });
   }
-  /* Sans date dans la page, le numéro ordonne : il grandit. */
+  /* Le numéro reste l'ordre sûr : il grandit à chaque publication. */
   return [...trouves.values()].sort((a, b) => b.numero - a.numero).slice(0, VEILLE_MAX);
 }
 
@@ -1444,7 +1482,7 @@ async function servirVeille(request, env, ctx) {
   if (garde) return garde;
 
   const [commlink, statut, video] = await Promise.allSettled([
-    texteDistant(RSI_COMM_LINK, 15).then(lireCommLinks),
+    texteDistant(RSI_COMM_LINK, 15).then((h) => lireCommLinks(h)),
     texteDistant(FLUX_STATUT, 12).then(lireRss),
     identifiantChaine().then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom),
   ]);
