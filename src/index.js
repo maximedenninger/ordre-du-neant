@@ -1279,17 +1279,31 @@ const CHAINE_YOUTUBE = 'https://www.youtube.com/@StarCitizen';
 const FLUX_YOUTUBE = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
 const VEILLE_MAX = 20;
 
-async function texteDistant(adresse, secondes = 12) {
-  const r = await fetch(adresse, {
-    headers: {
-      'User-Agent': UA_VEILLE,
-      'Accept-Language': 'en',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    },
-    signal: AbortSignal.timeout(secondes * 1000),
-  });
-  if (!r.ok) throw new Error(new URL(adresse).hostname + ' ' + r.status);
-  return r.text();
+const patienter = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* RSI refuse une visite de temps en temps, par 403, sans raison
+   durable : la suivante repasse. Deux tentatives espacées suffisent
+   à absorber la plupart de ces refus. */
+async function texteDistant(adresse, secondes = 12, essais = 2) {
+  let derniere;
+  for (let i = 0; i < essais; i += 1) {
+    try {
+      const r = await fetch(adresse, {
+        headers: {
+          'User-Agent': UA_VEILLE,
+          'Accept-Language': 'en',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(secondes * 1000),
+      });
+      if (!r.ok) throw new Error(new URL(adresse).hostname + ' ' + r.status);
+      return await r.text();
+    } catch (e) {
+      derniere = e;
+      if (i + 1 < essais) await patienter(2500);
+    }
+  }
+  throw derniere;
 }
 
 /** Les entités et les blocs CDATA, rendus lisibles. */
@@ -1464,6 +1478,47 @@ function lireAtom(xml) {
 const MOTS_NOTES = /patch\s*notes?|hotfix|\balpha\s*\d|\b\d+\.\d+\.\d+|\bptu\b|live\s*release/i;
 const canalDe = (p) => (p.source === 'statut' || MOTS_NOTES.test(p.titre) ? 'notes' : 'bulletin');
 
+/* ---- Le repli sur la dernière bonne copie ---- */
+
+/* Un refus passager ne doit pas faire disparaître les nouvelles :
+   chaque relevé réussi est gardé, et quand la source se dérobe on
+   ressert la dernière copie en le disant. Le salon garde ce qu'il
+   avait, et personne n'est réveillé pour un 403 d'une minute.
+
+   L'espace KV est celui de l'histoire des prix : une seule réserve
+   pour le site, des clés préfixées pour ne pas se marcher dessus. */
+const VEILLE_REPLI_HEURES = 24;
+
+async function avecRepli(env, nom, tache) {
+  const cle = 'veille:' + nom;
+  try {
+    const valeur = await tache();
+    if (env.MARCHE_HISTOIRE && valeur.length) {
+      await env.MARCHE_HISTOIRE.put(
+        cle,
+        JSON.stringify({ date: new Date().toISOString(), valeur }),
+        { expirationTtl: 7 * 86400 },
+      ).catch(() => {});
+    }
+    return { etat: { ok: true, n: valeur.length }, valeur };
+  } catch (e) {
+    const erreur = String(e?.message ?? e);
+    const brut = env.MARCHE_HISTOIRE ? await env.MARCHE_HISTOIRE.get(cle).catch(() => null) : null;
+    if (brut) {
+      const garde = JSON.parse(brut);
+      const heures = (Date.now() - Date.parse(garde.date)) / 3600e3;
+      if (heures <= VEILLE_REPLI_HEURES) {
+        return {
+          etat: { ok: true, n: garde.valeur.length, repli: true, depuis: garde.date, erreur },
+          valeur: garde.valeur,
+        };
+      }
+    }
+    /* Plus de copie, ou trop vieille : là, c'est une vraie panne. */
+    return { etat: { ok: false, erreur }, valeur: [] };
+  }
+}
+
 async function servirVeille(request, env, ctx) {
   const url = new URL(request.url);
   const cache = caches.default;
@@ -1481,21 +1536,18 @@ async function servirVeille(request, env, ctx) {
   const garde = await cache.match(cle);
   if (garde) return garde;
 
-  const [commlink, statut, video] = await Promise.allSettled([
-    texteDistant(RSI_COMM_LINK, 15).then((h) => lireCommLinks(h)),
-    texteDistant(FLUX_STATUT, 12).then(lireRss),
-    identifiantChaine().then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom),
+  const [commlink, statut, video] = await Promise.all([
+    avecRepli(env, 'commlink', () => texteDistant(RSI_COMM_LINK, 15).then((h) => lireCommLinks(h))),
+    avecRepli(env, 'statut', () => texteDistant(FLUX_STATUT, 12).then(lireRss)),
+    avecRepli(env, 'video', () => identifiantChaine()
+      .then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom)),
   ]);
 
   const etat = {};
   const publications = [];
   [['commlink', commlink], ['statut', statut], ['video', video]].forEach(([nom, r]) => {
-    if (r.status === 'fulfilled') {
-      etat[nom] = { ok: true, n: r.value.length };
-      publications.push(...r.value);
-    } else {
-      etat[nom] = { ok: false, erreur: String(r.reason?.message ?? r.reason) };
-    }
+    etat[nom] = r.etat;
+    publications.push(...r.valeur);
   });
 
   /* Les trois sources muettes, c'est une panne : on le dit avec
@@ -1512,7 +1564,10 @@ async function servirVeille(request, env, ctx) {
       .sort((a, b) => (Date.parse(b.date ?? 0) || 0) - (Date.parse(a.date ?? 0) || 0)),
   };
 
-  const sortie = reponse(corps, 200, VEILLE_CACHE_SECONDES);
+  /* Une réponse bâtie sur une copie de secours se garde moins
+     longtemps : on veut retenter la vraie source assez vite. */
+  const replie = Object.values(etat).some((e) => e.repli);
+  const sortie = reponse(corps, 200, replie ? 120 : VEILLE_CACHE_SECONDES);
   ctx.waitUntil(cache.put(cle, sortie.clone()));
   return sortie;
 }
