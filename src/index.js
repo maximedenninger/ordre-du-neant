@@ -1278,6 +1278,10 @@ const FLUX_STATUT = 'https://status.robertsspaceindustries.com/index.xml';
 const CHAINE_YOUTUBE = 'https://www.youtube.com/@StarCitizen';
 const FLUX_YOUTUBE = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
 const VEILLE_MAX = 20;
+/* Les notes de patch ne paraissent pas en Comm-Link : CIG les publie
+   dans ce fil de Spectrum, et nulle part ailleurs. */
+const SPECTRUM_FILS = 'https://robertsspaceindustries.com/api/spectrum/forum/channel/threads';
+const SPECTRUM_PATCH = '190048';
 
 const patienter = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1425,6 +1429,15 @@ function lireCommLinks(html, maintenant = Date.now()) {
   return [...trouves.values()].sort((a, b) => b.numero - a.numero).slice(0, VEILLE_MAX);
 }
 
+/* La liste n'affiche qu'une dizaine d'articles par page. La seconde
+   page double la moisson, et son absence n'est pas une raison de
+   tout perdre : on la lit si elle vient. */
+async function pagesCommLink() {
+  const premiere = await texteDistant(RSI_COMM_LINK, 15);
+  const seconde = await texteDistant(RSI_COMM_LINK + '?page=2', 12).catch(() => '');
+  return premiere + '\n' + seconde;
+}
+
 /* ---- 2. L'état des serveurs ---- */
 
 function lireRss(xml) {
@@ -1450,10 +1463,28 @@ function lireRss(xml) {
    changer de chaîne, pas nous de déploiement. */
 async function identifiantChaine() {
   const html = await texteDistant(CHAINE_YOUTUBE, 12);
-  const m = /"(?:channelId|externalId)"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
+  /* La page cite d'autres chaînes que la sienne, dont celle de 2012
+     qui dort depuis la campagne Kickstarter : on prend d'abord le
+     lien canonique, qui ne peut désigner qu'elle-même. */
+  const m = /<link[^>]+rel="canonical"[^>]+href="https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{20,})"/i.exec(html)
+    || /"externalId"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
+    || /"channelId"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
     || /channel\/(UC[\w-]{20,})/.exec(html);
   if (!m) throw new Error('identifiant de chaîne introuvable');
   return m[1];
+}
+
+/* Garde-fou : une chaîne officielle publie toutes les semaines. Si
+   la plus récente vidéo a des mois, c'est qu'on lit la mauvaise
+   chaîne, et mieux vaut une panne visible qu'un silence poli. */
+const MOIS_MORT = 120 * 86400e3;
+
+function videosFraiches(entrees) {
+  const dernier = entrees.reduce((max, e) => Math.max(max, Date.parse(e.date ?? 0) || 0), 0);
+  if (dernier && Date.now() - dernier > MOIS_MORT) {
+    throw new Error('chaîne muette depuis ' + new Date(dernier).toISOString().slice(0, 10) + ', mauvais identifiant');
+  }
+  return entrees;
 }
 
 function lireAtom(xml) {
@@ -1524,6 +1555,28 @@ async function servirVeille(request, env, ctx) {
   const cache = caches.default;
   const cle = new Request(url.origin + '/api/veille', { method: 'GET' });
 
+  /* Mise au point : /api/veille?brut=spectrum rend la réponse de
+     l'API des forums telle quelle. Les notes de patch de CIG sont
+     publiées là et nulle part ailleurs ; il faut en connaître la
+     forme exacte avant d'écrire le relevé. */
+  if (url.searchParams.get('brut') === 'spectrum') {
+    const r = await fetch(SPECTRUM_FILS, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': UA_VEILLE,
+        Accept: 'application/json',
+        Referer: 'https://robertsspaceindustries.com/spectrum/community/SC',
+      },
+      body: JSON.stringify({ channel_id: SPECTRUM_PATCH, page: 1, sort: 'newest' }),
+      signal: AbortSignal.timeout(15000),
+    }).catch((e) => null);
+    const texte = r ? await r.text().catch(() => '') : 'ECHEC DE LA REQUETE';
+    return new Response(`statut ${r ? r.status : 0}\n\n` + texte.slice(0, 30000), {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+
   /* Mise au point : /api/veille?brut=1 rend la page de RSI telle
      qu'elle arrive, pour écrire le relevé sans rien deviner. */
   if (url.searchParams.get('brut') === '1') {
@@ -1537,10 +1590,10 @@ async function servirVeille(request, env, ctx) {
   if (garde) return garde;
 
   const [commlink, statut, video] = await Promise.all([
-    avecRepli(env, 'commlink', () => texteDistant(RSI_COMM_LINK, 15).then((h) => lireCommLinks(h))),
+    avecRepli(env, 'commlink', () => pagesCommLink().then((h) => lireCommLinks(h))),
     avecRepli(env, 'statut', () => texteDistant(FLUX_STATUT, 12).then(lireRss)),
     avecRepli(env, 'video', () => identifiantChaine()
-      .then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom)),
+      .then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom).then(videosFraiches)),
   ]);
 
   const etat = {};
