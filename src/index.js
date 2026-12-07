@@ -1286,6 +1286,13 @@ const CHAINES_YOUTUBE = [
 /* Dernier recours : l'ancienne adresse de flux par nom d'utilisateur,
    qui ne demande aucun identifiant interne. */
 const FLUX_YOUTUBE_NOM = 'https://www.youtube.com/feeds/videos.xml?user=RobertsSpaceInd';
+/* Une chaîne tient ses vidéos longues et ses shorts dans deux listes
+   automatiques, dérivées de son identifiant : UULF pour les unes,
+   UUSH pour les autres. Les lire séparément donne les deux, là où le
+   flux de la chaîne n'en montre qu'une quinzaine, tous formats
+   mêlés. */
+const FLUX_LISTE = 'https://www.youtube.com/feeds/videos.xml?playlist_id=';
+const listeDe = (id, prefixe) => prefixe + id.slice(2);
 const FLUX_YOUTUBE = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
 const VEILLE_MAX = 20;
 /* Les notes de patch ne paraissent pas en Comm-Link : CIG les publie
@@ -1511,6 +1518,20 @@ function videosFraiches(entrees) {
 /* On essaie les identifiants l'un après l'autre et on garde le
    premier dont le flux est vivant : la bonne chaîne se désigne
    ainsi toute seule, sans qu'on ait à la figer dans le code. */
+/* Les deux listes de la chaîne, fusionnées sans doublon. Si elles
+   se dérobent, le flux de la chaîne déjà lu fait l'affaire : mieux
+   vaut quinze vidéos mêlées que rien du tout. */
+async function videosEtShorts(id, chaine) {
+  const lots = await Promise.all(['UULF', 'UUSH'].map((prefixe) => texteDistant(FLUX_LISTE + listeDe(id, prefixe), 12, 1)
+    .then((xml) => lireAtom(xml).map((v) => ({ ...v, format: prefixe === 'UUSH' ? 'short' : 'video' })))
+    .catch(() => [])));
+
+  const tout = new Map();
+  for (const v of [...lots.flat(), ...chaine]) if (v.id && !tout.has(v.id)) tout.set(v.id, v);
+  const fusion = [...tout.values()].sort((a, b) => (Date.parse(b.date ?? 0) || 0) - (Date.parse(a.date ?? 0) || 0));
+  return fusion.slice(0, VEILLE_MAX);
+}
+
 async function videosDeLaChaine() {
   const essais = [];
 
@@ -1524,7 +1545,8 @@ async function videosDeLaChaine() {
     }
     for (const id of idsPossibles(html)) {
       try {
-        return videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1)));
+        const chaine = videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1)));
+        return await videosEtShorts(id, chaine);
       } catch (e) {
         essais.push(`${id} : ${e.message}`);
       }
@@ -1674,6 +1696,17 @@ async function servirVeille(request, env, ctx) {
         lignes.push(`flux par nom : ${v.length} vidéo(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
       } catch (e) {
         lignes.push(`flux par nom : ${e.message}`);
+      }
+      const idSonde = (/UC[\w-]{20,}/.exec(lignes.join(' ')) || [])[0];
+      if (idSonde) {
+        for (const prefixe of ['UULF', 'UUSH']) {
+          try {
+            const v = lireAtom(await texteDistant(FLUX_LISTE + listeDe(idSonde, prefixe), 12, 1));
+            lignes.push(`liste ${prefixe} : ${v.length} entrée(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
+          } catch (e) {
+            lignes.push(`liste ${prefixe} : ${e.message}`);
+          }
+        }
       }
     } catch (e) {
       lignes.push('ECHEC : ' + e.message);
