@@ -1288,7 +1288,7 @@ const patienter = (ms) => new Promise((r) => setTimeout(r, ms));
 /* RSI refuse une visite de temps en temps, par 403, sans raison
    durable : la suivante repasse. Deux tentatives espacées suffisent
    à absorber la plupart de ces refus. */
-async function texteDistant(adresse, secondes = 12, essais = 2) {
+async function texteDistant(adresse, secondes = 12, essais = 2, enTetes = {}) {
   let derniere;
   for (let i = 0; i < essais; i += 1) {
     try {
@@ -1297,6 +1297,7 @@ async function texteDistant(adresse, secondes = 12, essais = 2) {
           'User-Agent': UA_VEILLE,
           'Accept-Language': 'en',
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          ...enTetes,
         },
         signal: AbortSignal.timeout(secondes * 1000),
       });
@@ -1461,17 +1462,23 @@ function lireRss(xml) {
 /* Le flux demande l'identifiant interne de la chaîne. On le
    relève sur sa page plutôt que de le figer ici : CIG peut
    changer de chaîne, pas nous de déploiement. */
-async function identifiantChaine() {
-  const html = await texteDistant(CHAINE_YOUTUBE, 12);
-  /* La page cite d'autres chaînes que la sienne, dont celle de 2012
-     qui dort depuis la campagne Kickstarter : on prend d'abord le
-     lien canonique, qui ne peut désigner qu'elle-même. */
-  const m = /<link[^>]+rel="canonical"[^>]+href="https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{20,})"/i.exec(html)
-    || /"externalId"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
-    || /"channelId"\s*:\s*"(UC[\w-]{20,})"/.exec(html)
-    || /channel\/(UC[\w-]{20,})/.exec(html);
-  if (!m) throw new Error('identifiant de chaîne introuvable');
-  return m[1];
+/* YouTube sert parfois une page de consentement à la place de la
+   chaîne, et la page cite d'autres chaînes que la sienne, dont celle
+   de 2012 qui dort depuis la campagne Kickstarter. On relève donc
+   tous les identifiants possibles, du plus sûr au plus douteux. */
+const COOKIE_YOUTUBE = 'CONSENT=YES+cb; SOCS=CAI';
+
+function idsPossibles(html) {
+  const vus = [];
+  const ajoute = (m) => { if (m && !vus.includes(m[1])) vus.push(m[1]); };
+  ajoute(/<link[^>]+rel="canonical"[^>]+href="https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{20,})"/i.exec(html));
+  ajoute(/"externalId"\s*:\s*"(UC[\w-]{20,})"/.exec(html));
+  ajoute(/"channelId"\s*:\s*"(UC[\w-]{20,})"/.exec(html));
+  ajoute(/"browseId"\s*:\s*"(UC[\w-]{20,})"/.exec(html));
+  for (const m of String(html).matchAll(/channel\/(UC[\w-]{20,})/g)) {
+    if (!vus.includes(m[1])) vus.push(m[1]);
+  }
+  return vus.slice(0, 5);
 }
 
 /* Garde-fou : une chaîne officielle publie toutes les semaines. Si
@@ -1485,6 +1492,25 @@ function videosFraiches(entrees) {
     throw new Error('chaîne muette depuis ' + new Date(dernier).toISOString().slice(0, 10) + ', mauvais identifiant');
   }
   return entrees;
+}
+
+/* On essaie les identifiants l'un après l'autre et on garde le
+   premier dont le flux est vivant : la bonne chaîne se désigne
+   ainsi toute seule, sans qu'on ait à la figer dans le code. */
+async function videosDeLaChaine() {
+  const html = await texteDistant(CHAINE_YOUTUBE, 12, 2, { Cookie: COOKIE_YOUTUBE });
+  const ids = idsPossibles(html);
+  if (!ids.length) throw new Error('aucun identifiant de chaîne sur la page');
+
+  let derniere;
+  for (const id of ids) {
+    try {
+      return videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1)));
+    } catch (e) {
+      derniere = e;
+    }
+  }
+  throw new Error(`aucune chaîne vivante parmi ${ids.length} candidate(s) : ${derniere?.message ?? derniere}`);
 }
 
 function lireAtom(xml) {
@@ -1555,6 +1581,33 @@ async function servirVeille(request, env, ctx) {
   const cache = caches.default;
   const cle = new Request(url.origin + '/api/veille', { method: 'GET' });
 
+  /* Mise au point : /api/veille?brut=youtube dit quelles chaînes la
+     page désigne et ce que chaque flux contient. */
+  if (url.searchParams.get('brut') === 'youtube') {
+    const lignes = [];
+    try {
+      const html = await texteDistant(CHAINE_YOUTUBE, 12, 1, { Cookie: COOKIE_YOUTUBE });
+      lignes.push('page : ' + html.length + ' octets');
+      lignes.push('titre : ' + (/<title>([^<]*)<\/title>/i.exec(html) || [])[1]);
+      const ids = idsPossibles(html);
+      lignes.push('candidats : ' + (ids.join(', ') || 'aucun'));
+      for (const id of ids) {
+        try {
+          const flux = await texteDistant(FLUX_YOUTUBE + id, 12, 1);
+          const v = lireAtom(flux);
+          lignes.push(`${id} : ${v.length} vidéo(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
+        } catch (e) {
+          lignes.push(`${id} : ${e.message}`);
+        }
+      }
+    } catch (e) {
+      lignes.push('ECHEC : ' + e.message);
+    }
+    return new Response(lignes.join('\n'), {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+
   /* Mise au point : /api/veille?brut=spectrum rend la réponse de
      l'API des forums telle quelle. Les notes de patch de CIG sont
      publiées là et nulle part ailleurs ; il faut en connaître la
@@ -1592,8 +1645,9 @@ async function servirVeille(request, env, ctx) {
   const [commlink, statut, video] = await Promise.all([
     avecRepli(env, 'commlink', () => pagesCommLink().then((h) => lireCommLinks(h))),
     avecRepli(env, 'statut', () => texteDistant(FLUX_STATUT, 12).then(lireRss)),
-    avecRepli(env, 'video', () => identifiantChaine()
-      .then((id) => texteDistant(FLUX_YOUTUBE + id, 12)).then(lireAtom).then(videosFraiches)),
+    /* Clé de réserve neuve : l'ancienne garde encore les cinq
+       vidéos de 2012, qu'il ne faut surtout pas resservir. */
+    avecRepli(env, 'videos', () => videosDeLaChaine()),
   ]);
 
   const etat = {};
