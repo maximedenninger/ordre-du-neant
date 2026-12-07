@@ -1275,7 +1275,17 @@ const VEILLE_CACHE_SECONDES = 600;
 const UA_VEILLE = 'OrdreDuNeant (https://ordre-du-neant.fr, 1.0)';
 const RSI_COMM_LINK = 'https://robertsspaceindustries.com/comm-link';
 const FLUX_STATUT = 'https://status.robertsspaceindustries.com/index.xml';
-const CHAINE_YOUTUBE = 'https://www.youtube.com/@StarCitizen';
+/* @StarCitizen n'est pas la chaîne officielle : c'est un compte
+   abandonné qui garde cinq vidéos de 2012 et ce joli pseudonyme.
+   Celle de CIG vit sous @RobertsSpaceInd. On essaie les deux, et le
+   flux vivant tranche. */
+const CHAINES_YOUTUBE = [
+  'https://www.youtube.com/@RobertsSpaceInd',
+  'https://www.youtube.com/@StarCitizen',
+];
+/* Dernier recours : l'ancienne adresse de flux par nom d'utilisateur,
+   qui ne demande aucun identifiant interne. */
+const FLUX_YOUTUBE_NOM = 'https://www.youtube.com/feeds/videos.xml?user=RobertsSpaceInd';
 const FLUX_YOUTUBE = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
 const VEILLE_MAX = 20;
 /* Les notes de patch ne paraissent pas en Comm-Link : CIG les publie
@@ -1487,6 +1497,10 @@ function idsPossibles(html) {
 const MOIS_MORT = 120 * 86400e3;
 
 function videosFraiches(entrees) {
+  /* Un flux vide veut dire que ce n'est pas un flux : page de
+     consentement, redirection, chaîne inconnue. Le dire plutôt que
+     de rendre zéro vidéo comme si de rien n'était. */
+  if (!entrees.length) throw new Error('flux vide, ce n\'est pas une chaîne');
   const dernier = entrees.reduce((max, e) => Math.max(max, Date.parse(e.date ?? 0) || 0), 0);
   if (dernier && Date.now() - dernier > MOIS_MORT) {
     throw new Error('chaîne muette depuis ' + new Date(dernier).toISOString().slice(0, 10) + ', mauvais identifiant');
@@ -1498,19 +1512,34 @@ function videosFraiches(entrees) {
    premier dont le flux est vivant : la bonne chaîne se désigne
    ainsi toute seule, sans qu'on ait à la figer dans le code. */
 async function videosDeLaChaine() {
-  const html = await texteDistant(CHAINE_YOUTUBE, 12, 2, { Cookie: COOKIE_YOUTUBE });
-  const ids = idsPossibles(html);
-  if (!ids.length) throw new Error('aucun identifiant de chaîne sur la page');
+  const essais = [];
 
-  let derniere;
-  for (const id of ids) {
+  for (const page of CHAINES_YOUTUBE) {
+    let html;
     try {
-      return videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1)));
+      html = await texteDistant(page, 12, 1, { Cookie: COOKIE_YOUTUBE });
     } catch (e) {
-      derniere = e;
+      essais.push(`${page} : ${e.message}`);
+      continue;
+    }
+    for (const id of idsPossibles(html)) {
+      try {
+        return videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1)));
+      } catch (e) {
+        essais.push(`${id} : ${e.message}`);
+      }
     }
   }
-  throw new Error(`aucune chaîne vivante parmi ${ids.length} candidate(s) : ${derniere?.message ?? derniere}`);
+
+  /* Aucune page n'a donné de chaîne vivante : il reste le flux par
+     nom d'utilisateur, hérité de l'ancien YouTube mais toujours servi. */
+  try {
+    return videosFraiches(lireAtom(await texteDistant(FLUX_YOUTUBE_NOM, 12, 1)));
+  } catch (e) {
+    essais.push(`flux par nom : ${e.message}`);
+  }
+
+  throw new Error('aucune chaîne vivante. ' + essais.join(' | '));
 }
 
 function lireAtom(xml) {
@@ -1528,12 +1557,52 @@ function lireAtom(xml) {
   }).slice(0, VEILLE_MAX);
 }
 
+/* ---- 4. Les notes de patch, sur Spectrum ---- */
+
+/* CIG ne publie ses notes de version nulle part ailleurs : ni en
+   Comm-Link, ni en flux. Le forum répond en POST, sans jeton, et
+   rend un fil par build. Il n'y a pas d'adresse dans la réponse,
+   on la reconstruit avec l'intitulé. */
+async function lireSpectrum() {
+  const r = await fetch(SPECTRUM_FILS, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_VEILLE,
+      Accept: 'application/json',
+      Referer: 'https://robertsspaceindustries.com/spectrum/community/SC',
+    },
+    body: JSON.stringify({ channel_id: SPECTRUM_PATCH, page: 1, sort: 'newest' }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error('spectrum ' + r.status);
+
+  const j = await r.json();
+  const fils = j?.data?.threads;
+  if (!Array.isArray(fils)) throw new Error('spectrum : ' + (j?.msg ?? 'réponse inattendue'));
+
+  return fils
+    .filter((f) => f && f.id && f.subject)
+    .map((f) => ({
+      id: 'sp:' + f.id,
+      source: 'spectrum',
+      titre: decoder(String(f.subject)).trim(),
+      url: 'https://robertsspaceindustries.com/spectrum/community/SC/forum/'
+        + SPECTRUM_PATCH + '/thread/' + f.slug,
+      date: f.time_created ? new Date(Number(f.time_created) * 1000).toISOString() : null,
+      auteur: f.member?.displayname ?? null,
+      resume: '',
+      image: null,
+    }))
+    .slice(0, VEILLE_MAX);
+}
+
 /* ---- Le tri entre les deux salons ---- */
 
 /* Ce qui décrit une version va dans les notes, le reste dans
    le bulletin. L'état des serveurs est opérationnel lui aussi. */
 const MOTS_NOTES = /patch\s*notes?|hotfix|\balpha\s*\d|\b\d+\.\d+\.\d+|\bptu\b|live\s*release/i;
-const canalDe = (p) => (p.source === 'statut' || MOTS_NOTES.test(p.titre) ? 'notes' : 'bulletin');
+const canalDe = (p) => (p.source === 'statut' || p.source === 'spectrum' || MOTS_NOTES.test(p.titre) ? 'notes' : 'bulletin');
 
 /* ---- Le repli sur la dernière bonne copie ---- */
 
@@ -1586,19 +1655,25 @@ async function servirVeille(request, env, ctx) {
   if (url.searchParams.get('brut') === 'youtube') {
     const lignes = [];
     try {
-      const html = await texteDistant(CHAINE_YOUTUBE, 12, 1, { Cookie: COOKIE_YOUTUBE });
-      lignes.push('page : ' + html.length + ' octets');
-      lignes.push('titre : ' + (/<title>([^<]*)<\/title>/i.exec(html) || [])[1]);
-      const ids = idsPossibles(html);
-      lignes.push('candidats : ' + (ids.join(', ') || 'aucun'));
-      for (const id of ids) {
-        try {
-          const flux = await texteDistant(FLUX_YOUTUBE + id, 12, 1);
-          const v = lireAtom(flux);
-          lignes.push(`${id} : ${v.length} vidéo(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
-        } catch (e) {
-          lignes.push(`${id} : ${e.message}`);
+      for (const page of CHAINES_YOUTUBE) {
+        const html = await texteDistant(page, 12, 1, { Cookie: COOKIE_YOUTUBE });
+        lignes.push(`${page} : ${html.length} octets, titre « ${(/<title>([^<]*)<\/title>/i.exec(html) || [])[1]} »`);
+        const ids = idsPossibles(html);
+        lignes.push('  candidats : ' + (ids.join(', ') || 'aucun'));
+        for (const id of ids) {
+          try {
+            const v = lireAtom(await texteDistant(FLUX_YOUTUBE + id, 12, 1));
+            lignes.push(`  ${id} : ${v.length} vidéo(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
+          } catch (e) {
+            lignes.push(`  ${id} : ${e.message}`);
+          }
         }
+      }
+      try {
+        const v = lireAtom(await texteDistant(FLUX_YOUTUBE_NOM, 12, 1));
+        lignes.push(`flux par nom : ${v.length} vidéo(s), la plus récente « ${v[0]?.titre} » du ${v[0]?.date}`);
+      } catch (e) {
+        lignes.push(`flux par nom : ${e.message}`);
       }
     } catch (e) {
       lignes.push('ECHEC : ' + e.message);
@@ -1642,8 +1717,9 @@ async function servirVeille(request, env, ctx) {
   const garde = await cache.match(cle);
   if (garde) return garde;
 
-  const [commlink, statut, video] = await Promise.all([
+  const [commlink, spectrum, statut, video] = await Promise.all([
     avecRepli(env, 'commlink', () => pagesCommLink().then((h) => lireCommLinks(h))),
+    avecRepli(env, 'spectrum', () => lireSpectrum()),
     avecRepli(env, 'statut', () => texteDistant(FLUX_STATUT, 12).then(lireRss)),
     /* Clé de réserve neuve : l'ancienne garde encore les cinq
        vidéos de 2012, qu'il ne faut surtout pas resservir. */
@@ -1652,7 +1728,7 @@ async function servirVeille(request, env, ctx) {
 
   const etat = {};
   const publications = [];
-  [['commlink', commlink], ['statut', statut], ['video', video]].forEach(([nom, r]) => {
+  [['commlink', commlink], ['spectrum', spectrum], ['statut', statut], ['video', video]].forEach(([nom, r]) => {
     etat[nom] = r.etat;
     publications.push(...r.valeur);
   });
