@@ -1323,6 +1323,10 @@ const VEILLE_MAX = 20;
    dans ce fil de Spectrum, et nulle part ailleurs. */
 const SPECTRUM_FILS = 'https://robertsspaceindustries.com/api/spectrum/forum/channel/threads';
 const SPECTRUM_PATCH = '190048';
+const SPECTRUM_FIL = 'https://robertsspaceindustries.com/api/spectrum/forum/thread/nested';
+/* Le corps des notes n'est lu que pour les plus récentes : le reste
+   ne passera de toute façon pas la fenêtre de fraîcheur du bot. */
+const SPECTRUM_CORPS = 5;
 
 const patienter = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1627,7 +1631,7 @@ async function lireSpectrum() {
   const fils = j?.data?.threads;
   if (!Array.isArray(fils)) throw new Error('spectrum : ' + (j?.msg ?? 'réponse inattendue'));
 
-  return fils
+  const notes = fils
     .filter((f) => f && f.id && f.subject)
     .map((f) => ({
       id: 'sp:' + f.id,
@@ -1639,8 +1643,81 @@ async function lireSpectrum() {
       auteur: f.member?.displayname ?? null,
       resume: '',
       image: null,
+      slug: f.slug,
     }))
     .slice(0, VEILLE_MAX);
+
+  /* Le titre seul n'apprend rien : « Patch Notes 13371922 » ne dit
+     pas ce qui change. On va chercher le corps des plus récentes,
+     et un échec laisse simplement le résumé vide. */
+  await Promise.all(notes.slice(0, SPECTRUM_CORPS).map(async (n) => {
+    if (!n.slug) return;
+    n.resume = await corpsDuFil(n.slug).catch(() => '');
+  }));
+
+  return notes;
+}
+
+/* Spectrum rend ses messages en blocs imbriqués dont la forme a
+   déjà changé deux fois. Plutôt que de parier sur un chemin précis,
+   on ramasse tout ce qui ressemble à du texte, où qu'il se trouve. */
+function texteDeJson(valeur, recoltes = [], profondeur = 0) {
+  if (profondeur > 12 || recoltes.length > 400) return recoltes;
+  if (Array.isArray(valeur)) {
+    for (const v of valeur) texteDeJson(v, recoltes, profondeur + 1);
+    return recoltes;
+  }
+  if (valeur && typeof valeur === 'object') {
+    for (const [cle, v] of Object.entries(valeur)) {
+      if (typeof v === 'string' && /^(text|body|plaintext|content)$/i.test(cle) && v.trim()) {
+        recoltes.push(v);
+      } else {
+        texteDeJson(v, recoltes, profondeur + 1);
+      }
+    }
+  }
+  return recoltes;
+}
+
+/* Les notes de patch sont longues et toujours bâties pareil : des
+   titres de section, puis des listes. On garde les premières lignes
+   utiles, en sautant les avertissements de testeur. */
+const LIGNES_INUTILES = /^(testing focus|copy to ptu|server info|known issues? and|please use|feedback|technical)/i;
+
+function resumerNotes(texte, limite = 900) {
+  const lignes = String(texte)
+    .split(/\n+/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 2 && !LIGNES_INUTILES.test(l));
+
+  const gardees = [];
+  let total = 0;
+  for (const l of lignes) {
+    const propre = l.length > 180 ? l.slice(0, 177) + '...' : l;
+    if (total + propre.length + 1 > limite) break;
+    gardees.push(propre);
+    total += propre.length + 1;
+  }
+  return gardees.join('\n');
+}
+
+/** Le corps d'un fil, réduit à ce qui tient dans un message. */
+async function corpsDuFil(slug) {
+  const r = await fetch(SPECTRUM_FIL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_VEILLE,
+      Accept: 'application/json',
+      Referer: 'https://robertsspaceindustries.com/spectrum/community/SC',
+    },
+    body: JSON.stringify({ slug, sort: 'oldest', page: 1 }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error('spectrum fil ' + r.status);
+  const j = await r.json();
+  const brut = texteDeJson(j).join('\n');
+  return resumerNotes(sansBalises(brut.replace(/<\/(p|li|div|h\d)>/gi, '\n')));
 }
 
 /* ---- Le tri entre les deux salons ---- */
@@ -1739,6 +1816,34 @@ async function servirVeille(request, env, ctx) {
           }
         }
       }
+    } catch (e) {
+      lignes.push('ECHEC : ' + e.message);
+    }
+    return new Response(lignes.join('\n'), {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+
+  /* Mise au point : /api/veille?brut=fil rend le corps du fil le plus
+     récent, tel que Spectrum le donne et tel que je le résume. */
+  if (url.searchParams.get('brut') === 'fil') {
+    const lignes = [];
+    try {
+      const notes = await lireSpectrum();
+      const n = notes[0];
+      lignes.push(`fil : ${n?.titre}`, `slug : ${n?.slug}`, '', '--- résumé retenu ---', n?.resume || '(vide)');
+      const r = await fetch(SPECTRUM_FIL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': UA_VEILLE,
+          Accept: 'application/json',
+          Referer: 'https://robertsspaceindustries.com/spectrum/community/SC',
+        },
+        body: JSON.stringify({ slug: n?.slug, sort: 'oldest', page: 1 }),
+        signal: AbortSignal.timeout(15000),
+      });
+      lignes.push('', `--- réponse brute (statut ${r.status}) ---`, (await r.text()).slice(0, 20000));
     } catch (e) {
       lignes.push('ECHEC : ' + e.message);
     }
