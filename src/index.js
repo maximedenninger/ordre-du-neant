@@ -872,19 +872,31 @@ const AGE_MAX_BRUT = 760 * JOUR;
    avec quatre SCU. */
 const STOCK_MIN = 50;
 
-async function uex(chemin) {
-  const r = await fetch(UEX + chemin, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': 'OrdreDuNeant (https://ordre-du-neant.fr, 1.0)',
-    },
-  });
-  if (!r.ok) throw new Error('UEX ' + r.status + ' sur ' + chemin);
-  const j = await r.json();
-  if (j.status !== 'ok' || !Array.isArray(j.data)) {
-    throw new Error('UEX réponse inattendue sur ' + chemin);
+/* UEX bégaie de temps en temps, comme RSI : une seconde tentative
+   deux secondes plus tard efface la plupart de ces hoquets. */
+async function uex(chemin, essais = 2) {
+  let derniere;
+  for (let i = 0; i < essais; i += 1) {
+    try {
+      const r = await fetch(UEX + chemin, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'OrdreDuNeant (https://ordre-du-neant.fr, 1.0)',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!r.ok) throw new Error('UEX ' + r.status + ' sur ' + chemin);
+      const j = await r.json();
+      if (j.status !== 'ok' || !Array.isArray(j.data)) {
+        throw new Error('UEX réponse inattendue sur ' + chemin);
+      }
+      return j.data;
+    } catch (e) {
+      derniere = e;
+      if (i + 1 < essais) await new Promise((r) => setTimeout(r, 2000));
+    }
   }
-  return j.data;
+  throw derniere;
 }
 
 /* Nom court et lisible d'un comptoir : « Area 18 · TDD » plutôt que
@@ -1187,8 +1199,10 @@ async function servirMarche(request, env, ctx) {
   const garde = await cache.match(cle);
   if (garde) return garde;
 
-  let corps;
-  try {
+  /* Même traitement que la veille : un hoquet d'UEX ne doit ni vider
+     les salons ni réveiller le commandement. On garde le dernier bon
+     relevé et on le ressert en le disant. */
+  const { etat, valeur } = await avecRepli(env, 'marche', async () => {
     const [marchandises, comptoirs, comptoirsBruts, prix, prixBruts] = await Promise.all([
       uex('/commodities'),
       uex('/terminals?type=commodity'),
@@ -1196,18 +1210,28 @@ async function servirMarche(request, env, ctx) {
       uex('/commodities_prices_all'),
       uex('/commodities_raw_prices_all'),
     ]);
-    corps = construireMarche({ marchandises, comptoirs, comptoirsBruts, prix, prixBruts });
-  } catch (e) {
-    /* UEX en panne : on le dit, le bot garde alors son dernier
-       message et le site affiche la raison. */
-    return reponse({ erreur: 'marche', message: String(e && e.message || e) }, 502, 60);
+    return construireMarche({ marchandises, comptoirs, comptoirsBruts, prix, prixBruts });
+  });
+
+  /* Ni relevé ni copie utilisable : là seulement, c'est une panne. */
+  if (!valeur) {
+    return reponse({ erreur: 'marche', message: etat.erreur }, 502, 60);
   }
 
-  /* L'instantané part en arrière-plan : il ne doit pas retarder
-     la réponse, et un échec de KV ne doit rien casser. */
-  ctx.waitUntil(noterInstantane(env, corps).catch((e) => console.error('histoire marché:', e.message)));
+  const corps = etat.repli
+    ? { ...valeur, repli: true, depuis: etat.depuis, erreur: etat.erreur }
+    : valeur;
 
-  const sortie = reponse(corps, 200, MARCHE_CACHE_SECONDES);
+  /* L'instantané part en arrière-plan : il ne doit pas retarder
+     la réponse, et un échec de KV ne doit rien casser. Une copie
+     resservie ne crée pas de point d'histoire, elle en a déjà un. */
+  if (!etat.repli) {
+    ctx.waitUntil(noterInstantane(env, corps).catch((e) => console.error('histoire marché:', e.message)));
+  }
+
+  /* Une réponse bâtie sur une copie se garde moins longtemps : on
+     veut retenter UEX dans les deux minutes. */
+  const sortie = reponse(corps, 200, etat.repli ? 120 : MARCHE_CACHE_SECONDES);
   ctx.waitUntil(cache.put(cle, sortie.clone()));
   return sortie;
 }
@@ -1641,14 +1665,17 @@ async function avecRepli(env, nom, tache) {
   const cle = 'veille:' + nom;
   try {
     const valeur = await tache();
-    if (env.MARCHE_HISTOIRE && valeur.length) {
+    /* Une liste vide ne remplace pas la réserve ; un objet, lui, vaut
+       d'être gardé dès qu'il existe. */
+    const utile = Array.isArray(valeur) ? valeur.length > 0 : !!valeur;
+    if (env.MARCHE_HISTOIRE && utile) {
       await env.MARCHE_HISTOIRE.put(
         cle,
         JSON.stringify({ date: new Date().toISOString(), valeur }),
         { expirationTtl: 7 * 86400 },
       ).catch(() => {});
     }
-    return { etat: { ok: true, n: valeur.length }, valeur };
+    return { etat: { ok: true, n: Array.isArray(valeur) ? valeur.length : 1 }, valeur };
   } catch (e) {
     const erreur = String(e?.message ?? e);
     const brut = env.MARCHE_HISTOIRE ? await env.MARCHE_HISTOIRE.get(cle).catch(() => null) : null;
@@ -1657,13 +1684,17 @@ async function avecRepli(env, nom, tache) {
       const heures = (Date.now() - Date.parse(garde.date)) / 3600e3;
       if (heures <= VEILLE_REPLI_HEURES) {
         return {
-          etat: { ok: true, n: garde.valeur.length, repli: true, depuis: garde.date, erreur },
+          etat: {
+            ok: true,
+            n: Array.isArray(garde.valeur) ? garde.valeur.length : 1,
+            repli: true, depuis: garde.date, erreur,
+          },
           valeur: garde.valeur,
         };
       }
     }
     /* Plus de copie, ou trop vieille : là, c'est une vraie panne. */
-    return { etat: { ok: false, erreur }, valeur: [] };
+    return { etat: { ok: false, erreur }, valeur: null };
   }
 }
 
@@ -1763,7 +1794,8 @@ async function servirVeille(request, env, ctx) {
   const publications = [];
   [['commlink', commlink], ['spectrum', spectrum], ['statut', statut], ['video', video]].forEach(([nom, r]) => {
     etat[nom] = r.etat;
-    publications.push(...r.valeur);
+    /* Une source en panne rend « rien », et non une liste vide. */
+    publications.push(...(r.valeur ?? []));
   });
 
   /* Les trois sources muettes, c'est une panne : on le dit avec
