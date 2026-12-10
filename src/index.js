@@ -1613,7 +1613,8 @@ function lireAtom(xml) {
    Comm-Link, ni en flux. Le forum répond en POST, sans jeton, et
    rend un fil par build. Il n'y a pas d'adresse dans la réponse,
    on la reconstruit avec l'intitulé. */
-async function lireSpectrum() {
+/** Une page de fils du forum. */
+async function pageSpectrum(page) {
   const r = await fetch(SPECTRUM_FILS, {
     method: 'POST',
     headers: {
@@ -1622,7 +1623,7 @@ async function lireSpectrum() {
       Accept: 'application/json',
       Referer: 'https://robertsspaceindustries.com/spectrum/community/SC',
     },
-    body: JSON.stringify({ channel_id: SPECTRUM_PATCH, page: 1, sort: 'newest' }),
+    body: JSON.stringify({ channel_id: SPECTRUM_PATCH, page, sort: 'newest' }),
     signal: AbortSignal.timeout(15000),
   });
   if (!r.ok) throw new Error('spectrum ' + r.status);
@@ -1630,6 +1631,23 @@ async function lireSpectrum() {
   const j = await r.json();
   const fils = j?.data?.threads;
   if (!Array.isArray(fils)) throw new Error('spectrum : ' + (j?.msg ?? 'réponse inattendue'));
+  return fils;
+}
+
+async function lireSpectrum() {
+  /* Le forum rend ses fils épinglés d'abord, et CIG épingle toutes
+     ses notes de version. Une note fraîche, pas encore épinglée,
+     se retrouve donc derrière vingt anciennes : on lit deux pages
+     et on classe par date nous-mêmes au lieu de faire confiance à
+     l'ordre d'arrivée. */
+  const [une, deux] = await Promise.all([
+    pageSpectrum(1),
+    pageSpectrum(2).catch(() => []),
+  ]);
+
+  const vus = new Map();
+  for (const f of [...une, ...deux]) if (f?.id && !vus.has(f.id)) vus.set(f.id, f);
+  const fils = [...vus.values()];
 
   const notes = fils
     .filter((f) => f && f.id && f.subject)
@@ -1645,6 +1663,7 @@ async function lireSpectrum() {
       image: null,
       slug: f.slug,
     }))
+    .sort((a, b) => (Date.parse(b.date ?? 0) || 0) - (Date.parse(a.date ?? 0) || 0))
     .slice(0, VEILLE_MAX);
 
   /* Le titre seul n'apprend rien : « Patch Notes 13371922 » ne dit
